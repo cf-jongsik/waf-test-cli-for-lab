@@ -1,0 +1,9 @@
+# exclude results folder
+results/*
+# exclude targets folder
+targets/*
+# exclude PayloadsAllTheThings folder
+PayloadsAllTheThings/*
+PayloadsAllTheThings
+host
+slugs
