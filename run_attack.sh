@@ -1,26 +1,35 @@
 #!/bin/bash
 
-# Configuration
+# ─── Configuration ───────────────────────────────────────────────────────────
 HOST_FILE="${2:-host}"
 if [[ ! -f "$HOST_FILE" ]]; then
   echo "Error: host file '$HOST_FILE' does not exist." >&2
-  echo "Usage: $0 [host-file]" >&2
-  echo "  host-file – a text file with one host per line, no spaces. Defaults to 'host'." >&2
+  echo "Usage: $0 [slug-file] [host-file]" >&2
+  echo "  slug-file – a text file with one slug per line. Defaults to 'slugs'." >&2
+  echo "  host-file – a text file with one host per line. Defaults to 'host'." >&2
   exit 1
 fi
 HOST=$(grep -v '^[[:space:]]*$' "$HOST_FILE" | grep -v '^[[:space:]]*#' | head -n 1)
 export HOST
 
-# Create results directory
-mkdir -p results
+mkdir -p results targets
 
-# System settings
+# Tunables via environment
+RATE="${RATE:-1000}"
+DURATION="${DURATION:-20s}"
+MAX_PAYLOADS="${MAX_PAYLOADS:-3000}"
+VARIANTS_PER_PAYLOAD="${VARIANTS_PER_PAYLOAD:-6}"
+BENIGN_RATIO="${BENIGN_RATIO:-0.25}"
+export RATE DURATION MAX_PAYLOADS VARIANTS_PER_PAYLOAD BENIGN_RATIO
+
+# System settings (root-only — skip if not privileged)
 ulimit -n 65535
-sudo sysctl -w net.inet.ip.portrange.first=16384 > /dev/null 2>&1
-sudo sysctl -w net.inet.tcp.msl=2000 > /dev/null 2>&1
+if [[ $EUID -eq 0 ]]; then
+  sysctl -w net.inet.ip.portrange.first=16384 > /dev/null 2>&1 || true
+  sysctl -w net.inet.tcp.msl=2000 > /dev/null 2>&1 || true
+fi
 
 # Formatter for post-processing vegeta reports
-# Example: vegeta report results/<slug>.bin | eval "$FORMATTER"
 if command -v jq &>/dev/null; then
   FORMATTER='jq -r "\(.requests) reqs | \(.rate | floor) rps | \(.success * 100 | floor)% OK | p99 \(.latencies.\"99th\" / 1000000 | floor)ms"'
 else
@@ -32,15 +41,25 @@ run_attack() {
   local ATTACK_HOST="${SLUG}.${HOST}"
   local TARGET_FILE="targets_${ATTACK_HOST}.http"
 
-  # Generate per-host target file
-  sed "s/TARGET_HOST/$ATTACK_HOST/g" targets.http >"targets/$TARGET_FILE"
+  echo "[+] Generating sophisticated targets for $ATTACK_HOST (max=$MAX_PAYLOADS variants=$VARIANTS_PER_PAYLOAD benign=${BENIGN_RATIO})"
 
-  echo "Starting vegeta against targets/$TARGET_FILE"
+  # Generate per-host targets using the sophisticated multi-vector JSON generator
+  MAX_PAYLOADS="$MAX_PAYLOADS" \
+  VARIANTS_PER_PAYLOAD="$VARIANTS_PER_PAYLOAD" \
+  BENIGN_RATIO="$BENIGN_RATIO" \
+    python3 generate_targets_json.py targets.http "$ATTACK_HOST" >"targets/$TARGET_FILE"
 
-  # Run attack and save binary results
-  vegeta attack -rate="1000" -duration="10s" -targets="targets/$TARGET_FILE" >"results/${SLUG}.bin"
+  local req_count
+  req_count=$(wc -l <"targets/$TARGET_FILE" 2>/dev/null || echo 0)
+  echo "[+] Generated $req_count JSON targets -> targets/$TARGET_FILE"
 
-  echo "Finished attack against $ATTACK_HOST -> results/${SLUG}.bin"
+  echo "[+] Starting vegeta at ${RATE} rps for ${DURATION} against $ATTACK_HOST"
+
+  # Use -format=json so vegeta properly handles headers & bodies
+  vegeta attack -format=json -rate="$RATE" -duration="$DURATION" -targets="targets/$TARGET_FILE" >"results/${SLUG}.bin"
+
+  echo "[+] Finished attack against $ATTACK_HOST -> results/${SLUG}.bin"
+  echo ""
 }
 
 SLUG_FILE="${1:-slugs}"
